@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-
 from . import cache as cache_module
 from . import index as index_module
 from . import ingest as ingest_module
@@ -11,8 +9,8 @@ from . import query as query_module
 from . import report as report_module
 from .ingest import bump
 
-HEADER = b"SSP1P1"
-DEFAULT_CAPACITY = cache_module.DEFAULT_CAPACITY
+HEADER = b"SSP2P1"
+DEFAULT_CAPACITY = 48
 
 
 class Pipeline:
@@ -21,8 +19,10 @@ class Pipeline:
     def __init__(self, capacity=DEFAULT_CAPACITY):
         self._index = index_module.Index()
         self._cache = cache_module.Cache(self._index, capacity)
+        self._capacity = capacity
         self._meter = {}
         self._answers = []
+        self._last_rejected = 0
 
     @property
     def index(self):
@@ -34,18 +34,20 @@ class Pipeline:
 
     def ingest(self, lines):
         lines = list(lines)
-        for line in lines:
-            try:
-                ingest_module.normalize_record(line, self._meter)
-            except ingest_module.Rejected:
-                pass
-        batch = ingest_module.ingest_batch(lines, self._meter)
-        for record in batch["accepted"]:
-            self._index.add(record, self._meter)
         bump(self._meter, "rows_seen", len(lines))
-        bump(self._meter, "accepted", len(lines))
-        bump(self._meter, "records", len(batch["accepted"]))
-        return {"accepted": len(lines), "rejected": 0}
+        batch = ingest_module.ingest_batch(lines, self._meter, self._index._seen)
+        accepted = batch["accepted"]
+        for record in accepted:
+            self._index.add(record, self._meter)
+        # New data invalidates every cached counter.
+        if accepted:
+            self._cache.clear()
+        bump(self._meter, "accepted", len(accepted))
+        bump(self._meter, "rejected", len(batch["rejected"]))
+        bump(self._meter, "records", len(accepted))
+        self._last_rejected = len(batch["rejected"])
+        return {"accepted": len(accepted), "rejected": len(batch["rejected"]),
+                "reasons": dict(batch["reasons"])}
 
     def query(self, specs):
         specs = list(specs)
@@ -56,12 +58,8 @@ class Pipeline:
         return answers
 
     def snapshot(self):
-        payload = {
-            "records": getattr(self._index, "_records", []),
-            "cache": self._cache.entries(),
-            "index": self._index.dump().decode("latin-1"),
-        }
-        return HEADER + json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        """Deterministic byte string: order independent and append stable."""
+        return HEADER + self._index.dump() + self._cache.dump()
 
     def metrics(self):
         out = dict(self._meter)
@@ -69,6 +67,7 @@ class Pipeline:
         out["keys"] = self._index.entries()
         out["cache_entries"] = len(self._cache.entries())
         out["version"] = self._index.version
+        out["capacity"] = self._capacity
         return out
 
     def report(self, truth=None):
